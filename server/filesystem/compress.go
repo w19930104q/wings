@@ -268,8 +268,12 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 		return nil
 	}
 
+	// created tracks every path created during extraction so that a failed
+	// extraction can be rolled back without leaving partial files behind.
+	var created []string
+
 	// Decompress and extract archive
-	return ex.Extract(ctx, opts.Reader, func(ctx context.Context, f archives.FileInfo) error {
+	err := ex.Extract(ctx, opts.Reader, func(ctx context.Context, f archives.FileInfo) error {
 		p := filepath.Join(opts.Directory, f.NameInArchive)
 		// If it is ignored, just don't do anything with the entry and skip over it.
 		if !opts.KeepDenylist {
@@ -283,6 +287,7 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 			if err := fs.mkdirAll(p, 0o755); err != nil {
 				return wrapError(err, opts.FileName)
 			}
+			created = append(created, p)
 			return nil
 		}
 		if f.Mode()&iofs.ModeSymlink != 0 {
@@ -295,6 +300,7 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 			if err := fs.Symlink(f.LinkTarget, p); err != nil && !errors.Is(err, ufs.ErrExist) {
 				return wrapError(err, opts.FileName)
 			}
+			created = append(created, p)
 			return nil
 		}
 		// Hard links, devices and other special files are not extracted.
@@ -312,10 +318,19 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 		if err := fs.Write(p, r, f.Size(), f.Mode()); err != nil {
 			return wrapError(err, opts.FileName)
 		}
+		created = append(created, p)
 		// Update the file modification time to the one set in the archive.
 		if err := fs.Chtimes(p, f.ModTime(), f.ModTime()); err != nil {
 			return wrapError(err, opts.FileName)
 		}
 		return nil
 	})
+	if err != nil {
+		// Remove every path that was created, in reverse order so that
+		// children are deleted before their parents.
+		for i := len(created) - 1; i >= 0; i-- {
+			_ = fs.unixFS.RemoveAll(created[i])
+		}
+	}
+	return err
 }

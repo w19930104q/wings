@@ -80,6 +80,9 @@ type quotaWriterAt struct {
 	io.WriterAt
 	server *server.Server
 	slot   *openFile
+	fs     *filesystem.Filesystem
+	path   string
+	quotaError bool
 }
 
 func (w quotaWriterAt) WriteAt(p []byte, off int64) (int, error) {
@@ -89,6 +92,7 @@ func (w quotaWriterAt) WriteAt(p []byte, off int64) (int, error) {
 
 	n, err := w.WriterAt.WriteAt(p, off)
 	if filesystem.IsErrorCode(err, filesystem.ErrCodeDiskSpace) {
+		w.quotaError = true
 		return n, ErrSSHQuotaExceeded
 	}
 	return n, err
@@ -96,6 +100,9 @@ func (w quotaWriterAt) WriteAt(p []byte, off int64) (int, error) {
 
 func (w quotaWriterAt) Close() error {
 	w.slot.close()
+	if w.quotaError && w.fs != nil {
+		_ = w.fs.Delete(w.path)
+	}
 	if c, ok := w.WriterAt.(io.Closer); ok {
 		return c.Close()
 	}
@@ -174,12 +181,6 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
 	l := h.logger.WithField("source", request.Filepath)
-	// If the user doesn't have enough space left on the server it should respond with an
-	// error since we won't be letting them write this file to the disk.
-	if !h.fs.HasSpaceAvailable(false) {
-		return nil, ErrSSHQuotaExceeded
-	}
-
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	// The specific permission required to perform this action. If the file exists on the
@@ -217,7 +218,7 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 		event = server.ActivitySftpCreate
 	}
 	h.events.MustLog(event, FileAction{Entity: request.Filepath})
-	return quotaWriterAt{WriterAt: f, server: h.server, slot: slot}, nil
+	return quotaWriterAt{WriterAt: f, server: h.server, slot: slot, fs: h.fs, path: request.Filepath}, nil
 }
 
 func setstatMode(request *sftp.Request) (os.FileMode, error) {
