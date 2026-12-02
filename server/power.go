@@ -132,10 +132,27 @@ func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error
 
 		// Run the pre-boot logic for the server before processing the environment start.
 		if err := s.onBeforeStart(); err != nil {
+			// Unfreeze and flush any deferred config changes so they are available
+			// for the next start attempt.
+			s.syncEnvDeferred = false
+			s.FlushPendingEnvSync()
 			return err
 		}
 
-		return s.Environment.Start(s.Context())
+		if err := s.Environment.Start(s.Context()); err != nil {
+			// Startup failed: unfreeze, flush pending config, and clean up any
+			// partial container that may have been left behind.
+			s.syncEnvDeferred = false
+			s.FlushPendingEnvSync()
+			s.cleanupFailedStart(s.Context())
+			return err
+		}
+
+		// Startup succeeded: unfreeze and flush any deferred config so the next
+		// restart picks up changes that arrived during this session.
+		s.syncEnvDeferred = false
+		s.FlushPendingEnvSync()
+		return nil
 	case PowerActionStop:
 		fallthrough
 	case PowerActionRestart:
@@ -150,19 +167,34 @@ func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error
 			// probably handle that nicely here, but I'd rather just pass it back up the stack for now.
 			// Either way, any type of error indicates we should not attempt to start the server back
 			// up.
+			s.syncEnvDeferred = false
+			s.FlushPendingEnvSync()
 			return err
 		}
 
 		if action == PowerActionStop {
+			s.syncEnvDeferred = false
+			s.FlushPendingEnvSync()
 			return nil
 		}
 
 		// Now actually try to start the process by executing the normal pre-boot logic.
 		if err := s.onBeforeStart(); err != nil {
+			s.syncEnvDeferred = false
+			s.FlushPendingEnvSync()
 			return err
 		}
 
-		return s.Environment.Start(s.Context())
+		if err := s.Environment.Start(s.Context()); err != nil {
+			s.syncEnvDeferred = false
+			s.FlushPendingEnvSync()
+			s.cleanupFailedStart(s.Context())
+			return err
+		}
+
+		s.syncEnvDeferred = false
+		s.FlushPendingEnvSync()
+		return nil
 	case PowerActionTerminate:
 		return s.Environment.Terminate(s.Context(), "SIGKILL")
 	}
@@ -179,6 +211,12 @@ func (s *Server) onBeforeStart() error {
 	if err := s.Sync(); err != nil {
 		return errors.WithMessage(err, "unable to sync server data from Panel instance")
 	}
+
+	// Freeze the environment configuration snapshot. From this point until
+	// Environment.Start() completes (or fails), any SyncWithEnvironment calls
+	// from concurrent goroutines will be deferred rather than overwriting the
+	// configuration the container is about to be created with.
+	s.syncEnvDeferred = true
 
 	// Disallow start & restart if the server is suspended. Do this check after performing a sync
 	// action with the Panel to ensure that we have the most up-to-date information for that server.
@@ -218,4 +256,14 @@ func (s *Server) onBeforeStart() error {
 
 	s.Log().Info("completed server preflight, starting boot process...")
 	return nil
+}
+
+// cleanupFailedStart removes any partially-created container that may have been
+// left behind by a failed Environment.Start call. This prevents half-started
+// containers from persisting on the system when a start attempt fails.
+func (s *Server) cleanupFailedStart(ctx context.Context) {
+	s.Log().Debug("cleaning up after failed server start")
+	if err := s.Environment.Destroy(); err != nil {
+		s.Log().WithField("error", err).Warn("failed to clean up environment after failed start")
+	}
 }

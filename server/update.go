@@ -21,6 +21,22 @@ import (
 func (s *Server) SyncWithEnvironment() {
 	s.Log().Debug("syncing server settings with environment")
 
+	// If the environment configuration is frozen (syncEnvDeferred is set by
+	// onBeforeStart after its initial sync), do not push configuration changes
+	// to the environment. The running start/restart has already taken a consistent
+	// snapshot of the configuration. Pushing now would create a mismatch between
+	// the configuration files written by onBeforeStart and the container created
+	// by Environment.Start.
+	//
+	// Instead, mark that there are pending environment changes. They will be
+	// flushed after Environment.Start completes, so the next start picks up
+	// the latest config.
+	if s.syncEnvDeferred {
+		s.Log().Debug("server environment config is frozen, deferring sync")
+		s.pendingEnvSync = true
+		return
+	}
+
 	cfg := s.Config()
 
 	// Update the environment settings using the new information from this server.
@@ -67,4 +83,23 @@ func (s *Server) SyncWithEnvironment() {
 			}(s)
 		}
 	}
+}
+
+// FlushPendingEnvSync applies any environment configuration changes that were
+// deferred because a power action was in progress. This is called after a power
+// action completes (success or failure) so that the next server start picks up
+// the latest configuration.
+func (s *Server) FlushPendingEnvSync() {
+	// Ensure the freeze flag is cleared even if the caller didn't do so
+	// (e.g. due to an unexpected panic between onBeforeStart and the cleanup).
+	s.syncEnvDeferred = false
+
+	if !s.pendingEnvSync {
+		return
+	}
+	s.Log().Debug("flushing deferred environment configuration changes")
+	s.pendingEnvSync = false
+
+	// Re-run the sync with the environment now that the freeze is lifted.
+	s.SyncWithEnvironment()
 }

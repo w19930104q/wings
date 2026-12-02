@@ -74,6 +74,16 @@ type Server struct {
 	wsBagLocker sync.Mutex
 	sftpBag     *system.ContextBag
 
+	// syncEnvDeferred is set by onBeforeStart after its initial Sync completes,
+	// freezing the environment configuration for the duration of Environment.Start.
+	// Concurrent SyncWithEnvironment calls will set pendingEnvSync instead of
+	// pushing to the environment while this is true.
+	syncEnvDeferred bool
+
+	// pendingEnvSync tracks whether environment configuration changes arrived while
+	// syncEnvDeferred was true and still need to be pushed.
+	pendingEnvSync bool
+
 	sinks map[system.SinkName]*system.SinkPool
 }
 
