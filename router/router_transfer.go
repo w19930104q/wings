@@ -12,11 +12,14 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+
+	"github.com/pterodactyl/wings/config"
 
 	"github.com/pterodactyl/wings/router/middleware"
 	"github.com/pterodactyl/wings/router/tokens"
@@ -66,6 +69,14 @@ func postTransfers(c *gin.Context) {
 			"error": "A transfer is already in progress for this server.",
 		})
 		return
+	}
+
+	// Clean up any residual server data directory from a previous failed or
+	// cancelled transfer attempt so that a new transfer does not mix old and
+	// new files.
+	dataPath := filepath.Join(config.Get().System.Data, u.String())
+	if err := os.RemoveAll(dataPath); err != nil && !os.IsNotExist(err) {
+		log.WithField("server", u.String()).WithError(err).Warn("transfer: failed to clean residual server data directory")
 	}
 
 	var trnsfr *transfer.Transfer
@@ -150,20 +161,52 @@ func postTransfers(c *gin.Context) {
 		hasChecksum      bool
 		checksumVerified bool
 	)
+
+	// Read multipart parts in a separate goroutine so that the select below
+	// can also react to context cancellation.  Without this, mr.NextPart()
+	// blocks indefinitely when the source disconnects after sending the
+	// archive but before the checksum field arrives, because ClearDeadlines
+	// has removed all read deadlines.  Reading from the channel in the select
+	// below allows cancellation signals (ctx.Done, request context) to break
+	// out of the loop even while the underlying read is blocked.
+	type partResult struct {
+		part *multipart.Part
+		err  error
+	}
+	partCh := make(chan partResult, 1)
+	partDone := make(chan struct{})
+	defer close(partDone)
+	go func() {
+		defer close(partCh)
+		for {
+			p, err := mr.NextPart()
+			select {
+			case partCh <- partResult{p, err}:
+			case <-partDone:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
 out:
 	for {
 		select {
 		case <-ctx.Done():
 			break out
-		default:
-			p, err := mr.NextPart()
-			if err == io.EOF {
+		case <-c.Request.Context().Done():
+			break out
+		case res, ok := <-partCh:
+			if !ok || res.err == io.EOF {
 				break out
 			}
-			if err != nil {
-				middleware.CaptureAndAbort(c, err)
+			if res.err != nil {
+				middleware.CaptureAndAbort(c, res.err)
 				return
 			}
+			p := res.part
 
 			name := p.FormName()
 			switch name {
@@ -263,6 +306,9 @@ func completeIncomingTransfer(manager *server.Manager, trnsfr *transfer.Transfer
 	transfer.Incoming().Remove(trnsfr)
 
 	if !successful {
+		// Reset the transferring flag so the server is not permanently locked
+		// after a failed or cancelled transfer.
+		trnsfr.Server.SetTransferring(false)
 		trnsfr.Server.Events().Publish(server.TransferStatusEvent, "failure")
 		manager.Remove(func(match *server.Server) bool {
 			return match == trnsfr.Server
