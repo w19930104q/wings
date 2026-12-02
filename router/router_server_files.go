@@ -26,6 +26,16 @@ import (
 	"github.com/pterodactyl/wings/server/filesystem"
 )
 
+// abortIfProtected checks if the server is in a protected state (installing,
+// transferring, or restoring) and aborts the request with a 403 Forbidden if so.
+func abortIfProtected(c *gin.Context, s *server.Server) bool {
+	if s.IsInProtectedState() {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": server.ErrServerInProtectedState.Error()})
+		return true
+	}
+	return false
+}
+
 // getServerFileContents returns the contents of a file on the server.
 func getServerFileContents(c *gin.Context) {
 	s := middleware.ExtractServer(c)
@@ -108,6 +118,10 @@ type renameFile struct {
 func putServerRenameFiles(c *gin.Context) {
 	s := ExtractServer(c)
 
+	if abortIfProtected(c, s) {
+		return
+	}
+
 	var data struct {
 		Root  string       `json:"root"`
 		Files []renameFile `json:"files"`
@@ -176,6 +190,10 @@ func putServerRenameFiles(c *gin.Context) {
 func postServerCopyFile(c *gin.Context) {
 	s := ExtractServer(c)
 
+	if abortIfProtected(c, s) {
+		return
+	}
+
 	var data struct {
 		Location string `json:"location"`
 	}
@@ -199,6 +217,10 @@ func postServerCopyFile(c *gin.Context) {
 // Deletes files from a server.
 func postServerDeleteFiles(c *gin.Context) {
 	s := ExtractServer(c)
+
+	if abortIfProtected(c, s) {
+		return
+	}
 
 	var data struct {
 		Root  string   `json:"root"`
@@ -249,6 +271,10 @@ func postServerDeleteFiles(c *gin.Context) {
 func postServerWriteFile(c *gin.Context) {
 	s := ExtractServer(c)
 
+	if abortIfProtected(c, s) {
+		return
+	}
+
 	f := c.Query("file")
 	f = "/" + strings.TrimLeft(f, "/")
 
@@ -294,6 +320,10 @@ func getServerPullingFiles(c *gin.Context) {
 // Writes the contents of the remote URL to a file on a server.
 func postServerPullRemoteFile(c *gin.Context) {
 	s := ExtractServer(c)
+
+	if abortIfProtected(c, s) {
+		return
+	}
 	var data struct {
 		// Deprecated
 		Directory  string `binding:"required_without=RootPath,omitempty" json:"directory"`
@@ -406,6 +436,10 @@ func deleteServerPullRemoteFile(c *gin.Context) {
 func postServerCreateDirectory(c *gin.Context) {
 	s := ExtractServer(c)
 
+	if abortIfProtected(c, s) {
+		return
+	}
+
 	var data struct {
 		Name string `json:"name"`
 		Path string `json:"path"`
@@ -436,6 +470,10 @@ func postServerCreateDirectory(c *gin.Context) {
 
 func postServerCompressFiles(c *gin.Context) {
 	s := ExtractServer(c)
+
+	if abortIfProtected(c, s) {
+		return
+	}
 
 	var data struct {
 		RootPath string   `json:"root"`
@@ -485,6 +523,10 @@ func postServerDecompressFiles(c *gin.Context) {
 	}
 
 	s := middleware.ExtractServer(c)
+
+	if abortIfProtected(c, s) {
+		return
+	}
 	lg := middleware.ExtractLogger(c).WithFields(log.Fields{"root_path": data.RootPath, "file": data.File})
 	lg.Debug("checking if space is available for file decompression")
 	err := s.Filesystem().SpaceAvailableForDecompression(context.Background(), data.RootPath, data.File)
@@ -525,6 +567,10 @@ var errInvalidFileMode = errors.New("invalid file mode")
 
 func postServerChmodFile(c *gin.Context) {
 	s := ExtractServer(c)
+
+	if abortIfProtected(c, s) {
+		return
+	}
 
 	var data struct {
 		Root  string      `json:"root"`
@@ -608,6 +654,10 @@ func postServerUploadFiles(c *gin.Context) {
 		return
 	}
 	middleware.ClearDeadlines(c)
+
+	if abortIfProtected(c, s) {
+		return
+	}
 
 	// Read the files one part at a time and write each straight to the server's
 	// disk.
