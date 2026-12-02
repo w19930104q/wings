@@ -10,6 +10,7 @@ import (
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/environment"
+	"github.com/pterodactyl/wings/system"
 )
 
 type CrashHandler struct {
@@ -17,6 +18,10 @@ type CrashHandler struct {
 
 	// Tracks the time of the last server crash event.
 	lastCrash time.Time
+
+	// Tracks whether a manual stop has been requested since the last crash.
+	// When true, the crash handler will not automatically restart the server.
+	stopRequested system.AtomicBool
 }
 
 // Returns the time of the last crash for this server instance.
@@ -32,6 +37,23 @@ func (cd *CrashHandler) SetLastCrash(t time.Time) {
 	cd.mu.Lock()
 	cd.lastCrash = t
 	cd.mu.Unlock()
+}
+
+// SetStopRequested marks that a manual stop has been requested, preventing
+// the crash handler from automatically restarting the server.
+func (cd *CrashHandler) SetStopRequested() {
+	cd.stopRequested.Store(true)
+}
+
+// IsStopRequested returns whether a manual stop has been requested since the
+// last time the flag was cleared.
+func (cd *CrashHandler) IsStopRequested() bool {
+	return cd.stopRequested.Load()
+}
+
+// ClearStopRequested clears the manual stop request flag.
+func (cd *CrashHandler) ClearStopRequested() {
+	cd.stopRequested.Store(false)
 }
 
 // Looks at the environment exit state to determine if the process exited cleanly or
@@ -54,6 +76,16 @@ func (s *Server) handleServerCrash() error {
 			s.PublishConsoleOutputFromDaemon("Aborting automatic restart, crash detection is disabled for this instance.")
 		}
 
+		return nil
+	}
+
+	// If a manual stop was requested after the crash was detected, do not attempt to
+	// automatically restart the server. The user has explicitly chosen to keep the
+	// server offline, and we should respect that decision.
+	if s.crasher.IsStopRequested() {
+		s.Log().Info("aborting automatic restart: manual stop was requested after crash detection")
+		s.PublishConsoleOutputFromDaemon("Aborting automatic restart, a manual stop was requested for this server.")
+		s.crasher.ClearStopRequested()
 		return nil
 	}
 

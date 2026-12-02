@@ -130,6 +130,10 @@ func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error
 			return ErrIsRunning
 		}
 
+		// An explicit start action clears any pending manual stop request, allowing
+		// the user to intentionally bring the server back online.
+		s.crasher.ClearStopRequested()
+
 		// Run the pre-boot logic for the server before processing the environment start.
 		if err := s.onBeforeStart(); err != nil {
 			return err
@@ -154,8 +158,17 @@ func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error
 		}
 
 		if action == PowerActionStop {
+			// Mark that a manual stop was requested so that any pending crash handler
+			// will not attempt to automatically restart the server. This ensures that
+			// a user-initiated stop is always respected, even if a crash was detected
+			// moments before the stop action was processed.
+			s.crasher.SetStopRequested()
 			return nil
 		}
+
+		// An explicit restart action clears any pending manual stop request, since the
+		// user has intentionally chosen to bring the server back online.
+		s.crasher.ClearStopRequested()
 
 		// Now actually try to start the process by executing the normal pre-boot logic.
 		if err := s.onBeforeStart(); err != nil {
@@ -164,6 +177,10 @@ func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error
 
 		return s.Environment.Start(s.Context())
 	case PowerActionTerminate:
+		// Mark that a manual stop was requested so that any pending crash handler
+		// will not attempt to automatically restart the server. A terminate/kill is
+		// a user-initiated action to force-stop the server.
+		s.crasher.SetStopRequested()
 		return s.Environment.Terminate(s.Context(), "SIGKILL")
 	}
 
