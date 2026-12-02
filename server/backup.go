@@ -18,8 +18,8 @@ import (
 	"github.com/pterodactyl/wings/server/filesystem"
 )
 
-// Notifies the panel of a backup's state and returns an error if one is encountered
-// while performing this action.
+// Notifies the panel of a backup's state and returns an error if one is
+// encountered while performing this action.
 func (s *Server) notifyPanelOfBackup(uuid string, ad *backup.ArchiveDetails, successful bool) error {
 	if err := s.client.SetBackupStatus(s.Context(), uuid, ad.ToRequest(successful)); err != nil {
 		if !remote.IsRequestError(err) {
@@ -126,6 +126,11 @@ func (s *Server) Backup(b backup.BackupInterface) error {
 //
 // In addition to the websocket event an API call is triggered to notify the
 // Panel of the new state.
+//
+// A rollback journal is created before any files are written. If the restore
+// fails for any reason the journal is replayed in reverse, returning every
+// file to its original name, content, size and modification time. The journal
+// lives on disk and therefore survives crashes.
 func (s *Server) RestoreBackup(b backup.BackupInterface, reader io.ReadCloser, truncate bool) (err error) {
 	// Local backups will not pass a reader through to this function, so check first
 	// to make sure it is a valid reader before trying to close it.
@@ -158,27 +163,54 @@ func (s *Server) RestoreBackup(b backup.BackupInterface, reader io.ReadCloser, t
 		}
 	}
 
+	// Create a rollback journal so that any failure during restore leaves
+	// the filesystem in its original state. The journal lives on disk and
+	// survives crashes.
+	journal, err := filesystem.NewRollbackJournal(s.Filesystem())
+	if err != nil {
+		return errors.WrapIf(err, "server/backup: restore: cannot create rollback journal")
+	}
+	defer func() {
+		if err != nil {
+			if rerr := journal.Rollback(); rerr != nil {
+				s.Log().WithField("error", rerr).Error("server/backup: restore: rollback failed, manual recovery may be needed")
+			}
+		} else {
+			if cerr := journal.Commit(); cerr != nil {
+				s.Log().WithField("error", cerr).Error("server/backup: restore: journal commit failed")
+			}
+		}
+	}()
+
 	// Attempt to restore the backup to the server by running through each entry
 	// in the file one at a time and writing them to the disk.
 	s.Log().Debug("starting file writing process for backup restoration")
 	err = b.Restore(s.Context(), reader, func(file string, info fs.FileInfo, r io.ReadCloser) error {
 		defer r.Close()
 		s.Events().Publish(DaemonMessageEvent, "(restoring): "+file)
-		return s.restoreEntry(file, info, r)
+		return s.restoreEntry(file, info, r, journal)
 	})
 
 	return errors.WithStackIf(err)
 }
 
-// restoreEntry restores a single entry of a backup archive.
-func (s *Server) restoreEntry(file string, info fs.FileInfo, r io.Reader) error {
+// restoreEntry restores a single entry of a backup archive, recording every
+// mutation in the rollback journal so the filesystem can be returned to its
+// original state if the restore fails.
+func (s *Server) restoreEntry(file string, info fs.FileInfo, r io.Reader, journal *filesystem.RollbackJournal) error {
 	switch {
 	case info.IsDir():
+		if err := journal.BeforeDir(file); err != nil {
+			return err
+		}
 		return s.Filesystem().CreateDirectory(file, "/")
 	case info.Mode()&fs.ModeSymlink != 0:
 		h, ok := info.Sys().(*tar.Header)
 		if !ok || h.Linkname == "" {
 			return nil
+		}
+		if err := journal.BeforeSymlink(file); err != nil {
+			return err
 		}
 		if err := s.Filesystem().CreateDirectory(filepath.Dir(file), "/"); err != nil {
 			return err
@@ -192,9 +224,9 @@ func (s *Server) restoreEntry(file string, info fs.FileInfo, r io.Reader) error 
 		return nil
 	}
 
-	// TODO: since this will be called a lot, it may be worth adding an optimized
-	// Write with Chtimes method to the UnixFS that is able to re-use the
-	// same dirfd and file name.
+	if err := journal.BeforeWrite(file, info.Mode(), info.Size()); err != nil {
+		return err
+	}
 	if err := s.Filesystem().Write(file, r, info.Size(), info.Mode()); err != nil {
 		return err
 	}

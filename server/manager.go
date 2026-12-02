@@ -217,6 +217,21 @@ func (m *Manager) InitServer(uuid string, data remote.ServerConfigurationRespons
 		return nil, errors.WithStackIf(err)
 	}
 
+	// Recover from a restore that was interrupted by a crash. A dangling
+	// rollback journal means the server's files were left in an inconsistent
+	// half-restored state. Rolling back returns every file to its original
+	// name, content, size and modification time.
+	if filesystem.RollbackJournalExists(s.fs) {
+		if j, jerr := filesystem.RecoverRollbackJournal(s.fs); jerr == nil && j != nil {
+			log.WithField("server", s.ID()).Warn("recovering from interrupted backup restore — rolling back to original state")
+			if rerr := j.Rollback(); rerr != nil {
+				log.WithField("server", s.ID()).WithField("error", rerr).Error("failed to roll back interrupted restore; manual recovery may be needed")
+			}
+		} else if jerr != nil {
+			log.WithField("server", s.ID()).WithField("error", jerr).Error("found rollback journal but could not open it for recovery")
+		}
+	}
+
 	// Right now we only support a Docker based environment, so I'm going to hard code
 	// this logic in. When we're ready to support other environment we'll need to make
 	// some modifications here, obviously.
